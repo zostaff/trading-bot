@@ -2,7 +2,7 @@
 
 Status: `completed`  
 Subsystem: `risk-engine`  
-Updated: `2026-03-15`
+Updated: `2026-03-16`
 
 ## 0) Spec Stage
 - [x] `TASK-RISK-001` Создать `requirements.md` с ID требований и acceptance criteria. (`REQ-RISK-001..009`)
@@ -35,6 +35,12 @@ Updated: `2026-03-15`
 - [x] `TASK-RISK-020` Подключить risk-engine в основной торговый цикл перед execution. (`REQ-RISK-001..007`)
 - [x] `TASK-RISK-021` Прогон в paper-режиме и валидация аудита. (`REQ-RISK-008`)
 - [x] `TASK-RISK-022` Обновить статус спеки и чеклист готовности подсистемы.
+
+## 5) Reliability Hardening (Alerts & Delivery)
+- [x] `TASK-RISK-023` Добавить fail-fast валидацию `TelegramNotifierConfig` и таймауты HTTP-клиента. (`REQ-RISK-006`, `REQ-RISK-009`) Результат: невалидный notifier не стартует, вызовы уведомлений ограничены по времени. Done: unit-тесты конфигурации/ошибок + `cargo test` зеленый.
+- [x] `TASK-RISK-024` Добавить обработку Telegram API `ok=false` при HTTP 200. (`REQ-RISK-006`) Результат: недоставленные алерты не считаются успешными. Done: unit-тест на ветку API-error.
+- [x] `TASK-RISK-025` Убрать silent-failure в `TradingCycle`: пробрасывать число ошибок доставки алертов из `on_trade_closed/on_equity_update/on_timer_tick/resume_trading`. (`REQ-RISK-006`, `REQ-RISK-008`) Результат: вызывающий слой получает признак деградации alerting. Done: тесты проверяют propagation во всех критичных путях.
+- [x] `TASK-RISK-026` Добавить bounded retry для недоставленных алертов и ограничение роста `alert_failures`. (`REQ-RISK-006`, `REQ-RISK-008`) Результат: алерты не теряются мгновенно при временных сбоях, память защищена от неограниченного роста. Done: unit-тесты retry/лимита буфера ошибок.
 
 Результат paper-run:
 - `paper_run.validation_passed=true`

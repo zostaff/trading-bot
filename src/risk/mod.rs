@@ -15,6 +15,7 @@ pub enum RiskState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasonCode {
     StateNotRunning,
+    ExternalGuardBlocked,
     RiskPerTradeExceeded,
     ExposureLimitExceeded,
     DailyStopBreached,
@@ -197,6 +198,7 @@ impl std::error::Error for RiskError {}
 pub struct RiskEngine {
     config: RiskConfig,
     state: RiskState,
+    external_guard_blocked: bool,
     consecutive_losses: u32,
     decision_audit: Vec<RiskDecisionAudit>,
     transition_audit: Vec<RiskTransitionAudit>,
@@ -209,6 +211,7 @@ impl RiskEngine {
         Ok(Self {
             config,
             state: RiskState::Running,
+            external_guard_blocked: false,
             consecutive_losses: 0,
             decision_audit: Vec::new(),
             transition_audit: vec![RiskTransitionAudit {
@@ -236,6 +239,14 @@ impl RiskEngine {
 
     pub fn take_pending_alerts(&mut self) -> Vec<RiskAlert> {
         core::mem::take(&mut self.pending_alerts)
+    }
+
+    pub fn set_external_guard_blocked(&mut self, blocked: bool) {
+        self.external_guard_blocked = blocked;
+    }
+
+    pub fn external_guard_blocked(&self) -> bool {
+        self.external_guard_blocked
     }
 
     pub fn evaluate_pre_trade(
@@ -276,6 +287,15 @@ impl RiskEngine {
                 snapshot,
                 now_ts,
                 RiskDecision::reject(ReasonCode::StateNotRunning),
+            );
+        }
+
+        if self.external_guard_blocked {
+            return self.audit_decision(
+                intent,
+                snapshot,
+                now_ts,
+                RiskDecision::reject(ReasonCode::ExternalGuardBlocked),
             );
         }
 
@@ -570,6 +590,20 @@ mod tests {
             decision.reason_code,
             Some(ReasonCode::ExposureLimitExceeded)
         );
+    }
+
+    #[test]
+    fn rejects_when_external_guard_is_blocked() {
+        let mut risk = engine();
+        risk.set_external_guard_blocked(true);
+
+        let decision = risk.evaluate_pre_trade(&intent(1.0, 10.0), &snapshot(), 1_100);
+        assert_eq!(decision.decision, DecisionKind::Reject);
+        assert_eq!(decision.reason_code, Some(ReasonCode::ExternalGuardBlocked));
+
+        risk.set_external_guard_blocked(false);
+        let allowed = risk.evaluate_pre_trade(&intent(1.0, 10.0), &snapshot(), 1_101);
+        assert_eq!(allowed.decision, DecisionKind::Allow);
     }
 
     #[test]
