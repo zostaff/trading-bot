@@ -6,6 +6,7 @@ use crate::risk::{
     AccountSnapshot, DecisionKind, ForceExitSignal, OrderIntent, PositionSnapshot, RiskAlert,
     RiskDecision, RiskEngine, RiskError,
 };
+use crate::signal::{OrderIntentMapError, OrderIntentMapper, SignalDecision};
 use std::collections::VecDeque;
 
 const ALERT_FAILURE_LOG_LIMIT: usize = 500;
@@ -14,6 +15,9 @@ const ALERT_MAX_RETRY_ATTEMPTS: u8 = 3;
 const QUALITY_EVENT_LOG_LIMIT: usize = 1_000;
 const MARKET_EVENT_BUFFER_LIMIT: usize = 50_000;
 const MARKET_DATA_FAILURE_LOG_LIMIT: usize = 500;
+const EXECUTION_FAILURE_LOG_LIMIT: usize = 500;
+const STORAGE_FAILURE_LOG_LIMIT: usize = 500;
+const STORAGE_EVENT_SCHEMA_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionRequest {
@@ -21,6 +25,26 @@ pub struct ExecutionRequest {
     pub market_id: String,
     pub signal_id: String,
     pub notional_usd: f64,
+}
+
+pub trait ExecutionPort {
+    fn submit_pending(&mut self, request: ExecutionRequest, now_ts_ms: i64) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradingCycleStorageEvent {
+    pub event_id: String,
+    pub run_id: String,
+    pub subsystem: String,
+    pub event_type: String,
+    pub event_ts_ms: i64,
+    pub ingest_ts_ms: i64,
+    pub schema_version: u16,
+    pub payload_json: String,
+}
+
+pub trait TradingCycleStorageSink {
+    fn append_event(&mut self, event: TradingCycleStorageEvent) -> Result<(), String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,7 +119,13 @@ pub struct MarketDataIngestResult {
 pub struct TradingCycle<N: AlertNotifier> {
     risk_engine: RiskEngine,
     notifier: N,
+    execution_port: Option<Box<dyn ExecutionPort>>,
+    storage_sink: Option<Box<dyn TradingCycleStorageSink>>,
+    storage_run_id: Option<String>,
+    storage_event_seq: u64,
+    storage_failures: Vec<String>,
     pending_execution: Vec<ExecutionRequest>,
+    execution_failures: Vec<String>,
     pending_market_events: VecDeque<NormalizedEvent>,
     dropped_market_events: usize,
     market_data_failures: Vec<String>,
@@ -111,7 +141,13 @@ impl<N: AlertNotifier> TradingCycle<N> {
         Self {
             risk_engine,
             notifier,
+            execution_port: None,
+            storage_sink: None,
+            storage_run_id: None,
+            storage_event_seq: 0,
+            storage_failures: Vec::new(),
             pending_execution: Vec::new(),
+            execution_failures: Vec::new(),
             pending_market_events: VecDeque::new(),
             dropped_market_events: 0,
             market_data_failures: Vec::new(),
@@ -123,6 +159,30 @@ impl<N: AlertNotifier> TradingCycle<N> {
         }
     }
 
+    pub fn with_execution_port(
+        risk_engine: RiskEngine,
+        notifier: N,
+        execution_port: Box<dyn ExecutionPort>,
+    ) -> Self {
+        let mut cycle = Self::new(risk_engine, notifier);
+        cycle.execution_port = Some(execution_port);
+        cycle
+    }
+
+    pub fn set_storage_sink(
+        &mut self,
+        run_id: impl Into<String>,
+        storage_sink: Box<dyn TradingCycleStorageSink>,
+    ) {
+        let run_id = run_id.into();
+        if run_id.trim().is_empty() {
+            self.push_storage_failure("run_id must be non-empty for storage sink".to_string());
+            return;
+        }
+        self.storage_run_id = Some(run_id);
+        self.storage_sink = Some(storage_sink);
+    }
+
     pub fn process_entry_signal(
         &mut self,
         intent: &OrderIntent,
@@ -132,6 +192,23 @@ impl<N: AlertNotifier> TradingCycle<N> {
         let decision = self
             .risk_engine
             .evaluate_pre_trade(intent, snapshot, now_ts);
+        let execution_queued = decision.decision == DecisionKind::Allow;
+        self.emit_storage_event(
+            "risk",
+            "risk.decision",
+            now_ts,
+            serde_json::json!({
+                "intent_id": &intent.intent_id,
+                "market_id": &intent.market_id,
+                "signal_id": &intent.signal_id,
+                "estimated_loss_usd": intent.estimated_loss_usd,
+                "notional_usd": intent.notional_usd,
+                "decision": format!("{:?}", decision.decision),
+                "reason_code": decision.reason_code.map(|reason| format!("{reason:?}")),
+                "execution_queued": execution_queued,
+            }),
+        );
+
         if decision.decision == DecisionKind::Allow {
             self.pending_execution.push(ExecutionRequest {
                 intent_id: intent.intent_id.clone(),
@@ -139,12 +216,56 @@ impl<N: AlertNotifier> TradingCycle<N> {
                 signal_id: intent.signal_id.clone(),
                 notional_usd: intent.notional_usd,
             });
+            self.emit_storage_event(
+                "trading_cycle",
+                "trading_cycle.execution_queued",
+                now_ts,
+                serde_json::json!({
+                    "intent_id": &intent.intent_id,
+                    "market_id": &intent.market_id,
+                    "signal_id": &intent.signal_id,
+                    "notional_usd": intent.notional_usd,
+                }),
+            );
+            self.dispatch_pending_execution(now_ts);
         }
         let alert_delivery_failures = self.dispatch_alerts();
         EntryProcessResult {
             decision,
-            execution_queued: decision.decision == DecisionKind::Allow,
+            execution_queued,
             alert_delivery_failures,
+        }
+    }
+
+    pub fn process_signal_decision(
+        &mut self,
+        decision: &SignalDecision,
+        snapshot: &AccountSnapshot,
+        now_ts: i64,
+    ) -> Result<Option<EntryProcessResult>, OrderIntentMapError> {
+        self.emit_storage_event(
+            "signal",
+            "signal.decision",
+            decision.signal_ts_ms,
+            serde_json::json!({
+                "decision_id": &decision.decision_id,
+                "market_id": &decision.market_id,
+                "action": format!("{:?}", decision.action),
+                "reason": decision.reason.map(|reason| format!("{reason:?}")),
+                "fair_prob_up": decision.fair_prob_up,
+                "market_prob_up": decision.market_prob_up,
+                "edge_bps": decision.edge_bps,
+                "suggested_notional_usd": decision.suggested_notional_usd,
+                "confidence": decision.confidence,
+                "observed_at_ts_ms": now_ts,
+            }),
+        );
+
+        let mapper = OrderIntentMapper;
+        if let Some(intent) = mapper.map(decision)? {
+            Ok(Some(self.process_entry_signal(&intent, snapshot, now_ts)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -155,11 +276,32 @@ impl<N: AlertNotifier> TradingCycle<N> {
         now_ts: i64,
     ) -> usize {
         self.risk_engine.on_trade_closed(pnl_usd, snapshot, now_ts);
+        self.emit_storage_event(
+            "risk",
+            "risk.trade_closed",
+            now_ts,
+            serde_json::json!({
+                "pnl_usd": pnl_usd,
+                "equity_usd": snapshot.equity_usd,
+                "day_start_equity_usd": snapshot.day_start_equity_usd,
+                "open_exposure_usd": snapshot.open_exposure_usd,
+            }),
+        );
         self.dispatch_alerts()
     }
 
     pub fn on_equity_update(&mut self, snapshot: &AccountSnapshot, now_ts: i64) -> usize {
         self.risk_engine.on_equity_update(snapshot, now_ts);
+        self.emit_storage_event(
+            "risk",
+            "risk.equity_update",
+            now_ts,
+            serde_json::json!({
+                "equity_usd": snapshot.equity_usd,
+                "day_start_equity_usd": snapshot.day_start_equity_usd,
+                "open_exposure_usd": snapshot.open_exposure_usd,
+            }),
+        );
         self.dispatch_alerts()
     }
 
@@ -169,6 +311,17 @@ impl<N: AlertNotifier> TradingCycle<N> {
         now_ts: i64,
     ) -> TimerTickResult {
         let exits = self.risk_engine.on_timer_tick(positions, now_ts);
+        for exit in &exits {
+            self.emit_storage_event(
+                "risk",
+                "risk.force_exit",
+                now_ts,
+                serde_json::json!({
+                    "position_id": exit.position_id,
+                    "reason": format!("{:?}", exit.reason),
+                }),
+            );
+        }
         let alert_delivery_failures = self.dispatch_alerts();
         TimerTickResult {
             exits,
@@ -178,6 +331,14 @@ impl<N: AlertNotifier> TradingCycle<N> {
 
     pub fn resume_trading(&mut self, operator_note: &str, now_ts: i64) -> Result<usize, RiskError> {
         self.risk_engine.resume_trading(operator_note, now_ts)?;
+        self.emit_storage_event(
+            "risk",
+            "risk.resume",
+            now_ts,
+            serde_json::json!({
+                "operator_note": operator_note,
+            }),
+        );
         Ok(self.dispatch_alerts())
     }
 
@@ -197,8 +358,14 @@ impl<N: AlertNotifier> TradingCycle<N> {
                 ts_ms: now_ts_ms,
                 source,
                 health,
-                signal,
+                signal: signal.clone(),
             });
+            self.emit_storage_event(
+                "market_data",
+                "market_data.quality_signal",
+                now_ts_ms,
+                quality_signal_storage_payload(source, health, &signal),
+            );
         }
     }
 
@@ -262,12 +429,20 @@ impl<N: AlertNotifier> TradingCycle<N> {
         &self.notifier
     }
 
+    pub fn set_execution_port(&mut self, execution_port: Box<dyn ExecutionPort>) {
+        self.execution_port = Some(execution_port);
+    }
+
     pub fn pending_execution(&self) -> &[ExecutionRequest] {
         &self.pending_execution
     }
 
     pub fn take_pending_execution(&mut self) -> Vec<ExecutionRequest> {
         core::mem::take(&mut self.pending_execution)
+    }
+
+    pub fn process_pending_execution(&mut self, now_ts_ms: i64) {
+        self.dispatch_pending_execution(now_ts_ms);
     }
 
     pub fn pending_market_events(&self) -> &VecDeque<NormalizedEvent> {
@@ -288,6 +463,14 @@ impl<N: AlertNotifier> TradingCycle<N> {
 
     pub fn alert_failures(&self) -> &[String] {
         &self.alert_failures
+    }
+
+    pub fn execution_failures(&self) -> &[String] {
+        &self.execution_failures
+    }
+
+    pub fn storage_failures(&self) -> &[String] {
+        &self.storage_failures
     }
 
     pub fn dropped_alerts(&self) -> usize {
@@ -362,6 +545,167 @@ impl<N: AlertNotifier> TradingCycle<N> {
         }
         self.market_data_failures.push(entry);
     }
+
+    fn dispatch_pending_execution(&mut self, now_ts_ms: i64) {
+        let Some(mut execution_port) = self.execution_port.take() else {
+            return;
+        };
+        let pending = core::mem::take(&mut self.pending_execution);
+        let mut failure_entries = Vec::new();
+        for request in pending {
+            self.emit_storage_event(
+                "execution",
+                "execution.submit_request",
+                now_ts_ms,
+                serde_json::json!({
+                    "intent_id": &request.intent_id,
+                    "market_id": &request.market_id,
+                    "signal_id": &request.signal_id,
+                    "notional_usd": request.notional_usd,
+                }),
+            );
+            match execution_port.submit_pending(request.clone(), now_ts_ms) {
+                Ok(()) => {
+                    self.emit_storage_event(
+                        "execution",
+                        "execution.submit_accepted",
+                        now_ts_ms,
+                        serde_json::json!({
+                            "intent_id": &request.intent_id,
+                            "market_id": &request.market_id,
+                            "signal_id": &request.signal_id,
+                            "notional_usd": request.notional_usd,
+                        }),
+                    );
+                }
+                Err(err) => {
+                    let intent_id = request.intent_id.clone();
+                    let signal_id = request.signal_id.clone();
+                    self.pending_execution.push(request);
+                    failure_entries.push(format!(
+                        "ts={} intent_id={} signal_id={} err={err}",
+                        now_ts_ms, intent_id, signal_id
+                    ));
+                    self.emit_storage_event(
+                        "execution",
+                        "execution.submit_failed",
+                        now_ts_ms,
+                        serde_json::json!({
+                            "intent_id": intent_id,
+                            "signal_id": signal_id,
+                            "error": err,
+                        }),
+                    );
+                }
+            }
+        }
+        self.execution_port = Some(execution_port);
+        for entry in failure_entries {
+            self.push_execution_failure(entry);
+        }
+    }
+
+    fn push_execution_failure(&mut self, entry: String) {
+        if self.execution_failures.len() >= EXECUTION_FAILURE_LOG_LIMIT {
+            self.execution_failures.remove(0);
+        }
+        self.execution_failures.push(entry);
+    }
+
+    fn push_storage_failure(&mut self, entry: String) {
+        if self.storage_failures.len() >= STORAGE_FAILURE_LOG_LIMIT {
+            self.storage_failures.remove(0);
+        }
+        self.storage_failures.push(entry);
+    }
+
+    fn emit_storage_event(
+        &mut self,
+        subsystem: &str,
+        event_type: &str,
+        event_ts_ms: i64,
+        payload: serde_json::Value,
+    ) {
+        if self.storage_sink.is_none() {
+            return;
+        }
+        let Some(run_id) = self.storage_run_id.clone() else {
+            return;
+        };
+        let payload_json = match serde_json::to_string(&payload) {
+            Ok(value) => value,
+            Err(err) => {
+                self.push_storage_failure(format!(
+                    "event_type={} err=payload_serialize_failed:{err}",
+                    event_type
+                ));
+                return;
+            }
+        };
+        self.storage_event_seq = self.storage_event_seq.saturating_add(1);
+        let event = TradingCycleStorageEvent {
+            event_id: format!(
+                "{}:{}:{}",
+                run_id,
+                sanitize_event_type_for_id(event_type),
+                self.storage_event_seq
+            ),
+            run_id,
+            subsystem: subsystem.to_string(),
+            event_type: event_type.to_string(),
+            event_ts_ms,
+            ingest_ts_ms: event_ts_ms,
+            schema_version: STORAGE_EVENT_SCHEMA_VERSION,
+            payload_json,
+        };
+        let Some(storage_sink) = self.storage_sink.as_mut() else {
+            return;
+        };
+        if let Err(err) = storage_sink.append_event(event) {
+            self.push_storage_failure(format!("event_type={} err={err}", event_type));
+        }
+    }
+}
+
+fn quality_signal_storage_payload(
+    source: FeedSource,
+    health: FeedHealthState,
+    signal: &QualitySignal,
+) -> serde_json::Value {
+    let signal_payload = match signal {
+        QualitySignal::StaleFeed {
+            source: signal_source,
+            stale_for_ms,
+        } => serde_json::json!({
+            "signal_type": "STALE_FEED",
+            "signal_source": format!("{signal_source:?}"),
+            "stale_for_ms": stale_for_ms,
+        }),
+        QualitySignal::FeedRecovered {
+            source: signal_source,
+        } => serde_json::json!({
+            "signal_type": "FEED_RECOVERED",
+            "signal_source": format!("{signal_source:?}"),
+        }),
+    };
+    serde_json::json!({
+        "source": format!("{source:?}"),
+        "health": format!("{health:?}"),
+        "signal": signal_payload,
+    })
+}
+
+fn sanitize_event_type_for_id(event_type: &str) -> String {
+    event_type
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn parse_quality_signal_payload(
@@ -428,10 +772,20 @@ fn parse_health_state(value: &str) -> Result<FeedHealthState, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::{
+        ExecutionAlert, ExecutionAlertNotifier, ExecutionConfig, ExecutionIntentKind,
+        ExecutionStateStore, ExecutionStatus, OrderPlannerVenueCapabilities, PaperExecutionGateway,
+        PaperExecutionGatewayConfig, TradingCycleExecutionEngine,
+    };
     use crate::notifier::{InMemoryNotifier, NotifierError};
     use crate::risk::{
         ForceExitReason, PauseReason, ReasonCode, RiskAlertKind, RiskConfig, RiskState,
     };
+    use crate::signal::{
+        DecisionAction, ExitProfile, FeatureBuilder, SignalConfig, SignalDecision,
+        SignalDecisionEngine, SkipReason,
+    };
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct FlakyNotifier {
@@ -467,6 +821,40 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct InMemoryExecutionAlertNotifier {
+        sent_alerts: Vec<ExecutionAlert>,
+    }
+
+    impl ExecutionAlertNotifier for InMemoryExecutionAlertNotifier {
+        fn send_execution_alert(&mut self, alert: &ExecutionAlert) -> Result<(), String> {
+            self.sent_alerts.push(alert.clone());
+            Ok(())
+        }
+    }
+
+    struct SharedExecutionPort {
+        engine: Arc<
+            Mutex<
+                TradingCycleExecutionEngine<PaperExecutionGateway, InMemoryExecutionAlertNotifier>,
+            >,
+        >,
+    }
+
+    impl ExecutionPort for SharedExecutionPort {
+        fn submit_pending(
+            &mut self,
+            request: ExecutionRequest,
+            now_ts_ms: i64,
+        ) -> Result<(), String> {
+            self.engine
+                .lock()
+                .expect("lock execution engine")
+                .process_entry_request(request, now_ts_ms)
+                .map_err(|err| err.to_string())
+        }
+    }
+
     fn risk_engine() -> RiskEngine {
         RiskEngine::new(RiskConfig::default(), 1_000).expect("risk engine init")
     }
@@ -486,6 +874,32 @@ mod tests {
             signal_id: "signal-1".to_string(),
             estimated_loss_usd: loss,
             notional_usd: notional,
+        }
+    }
+
+    fn signal_decision(action: DecisionAction, notional_usd: f64) -> SignalDecision {
+        SignalDecision {
+            decision_id: "sig-1".to_string(),
+            signal_ts_ms: 10_000,
+            market_id: "btc-5m".to_string(),
+            action,
+            reason: if action == DecisionAction::Skip {
+                Some(SkipReason::EdgeTooSmall)
+            } else {
+                None
+            },
+            fair_prob_up: 0.54,
+            market_prob_up: 0.50,
+            edge_bps: 40,
+            suggested_notional_usd: notional_usd,
+            confidence: 0.7,
+            exit_profile: Some(ExitProfile {
+                take_profit_bps: 20,
+                stop_loss_bps: 10,
+                signal_flip_exit: false,
+                max_hold_secs_hint: 30,
+            }),
+            features_json: "{}".to_string(),
         }
     }
 
@@ -533,6 +947,31 @@ mod tests {
         assert_eq!(result.decision.decision, DecisionKind::Allow);
         assert!(result.execution_queued);
         assert_eq!(cycle.pending_execution().len(), 1);
+    }
+
+    #[test]
+    fn process_signal_decision_maps_long_into_execution_request() {
+        let mut cycle = TradingCycle::new(risk_engine(), InMemoryNotifier::default());
+        let decision = signal_decision(DecisionAction::LongYes, 25.0);
+
+        let result = cycle
+            .process_signal_decision(&decision, &snapshot(1_000.0), 1_010)
+            .expect("signal mapping")
+            .expect("entry result");
+        assert!(result.execution_queued);
+        assert_eq!(cycle.pending_execution().len(), 1);
+    }
+
+    #[test]
+    fn process_signal_decision_skip_does_not_queue_execution() {
+        let mut cycle = TradingCycle::new(risk_engine(), InMemoryNotifier::default());
+        let decision = signal_decision(DecisionAction::Skip, 0.0);
+
+        let result = cycle
+            .process_signal_decision(&decision, &snapshot(1_000.0), 1_010)
+            .expect("signal mapping");
+        assert!(result.is_none());
+        assert!(cycle.pending_execution().is_empty());
     }
 
     #[test]
@@ -597,6 +1036,55 @@ mod tests {
             cycle.process_entry_signal(&intent(1.0, 50.0), &snapshot(1_000.0), 1_103);
         assert_eq!(after_resume.decision.decision, DecisionKind::Allow);
         assert!(after_resume.execution_queued);
+    }
+
+    #[test]
+    fn integration_signal_risk_execution_path_fills_without_manual_pending_drain() {
+        let execution_cfg = ExecutionConfig::default();
+        let execution_gateway =
+            PaperExecutionGateway::new(PaperExecutionGatewayConfig::default()).expect("gateway");
+        let execution_engine = TradingCycleExecutionEngine::new(
+            &execution_cfg,
+            OrderPlannerVenueCapabilities::default(),
+            ExecutionStateStore::in_memory(),
+            execution_gateway,
+            InMemoryExecutionAlertNotifier::default(),
+            5_000,
+        )
+        .expect("execution engine");
+        let shared_engine = Arc::new(Mutex::new(execution_engine));
+        let execution_port = SharedExecutionPort {
+            engine: Arc::clone(&shared_engine),
+        };
+
+        let mut cycle = TradingCycle::with_execution_port(
+            risk_engine(),
+            InMemoryNotifier::default(),
+            Box::new(execution_port),
+        );
+        let decision = signal_decision(DecisionAction::LongYes, 25.0);
+
+        let result = cycle
+            .process_signal_decision(&decision, &snapshot(1_000.0), 10_500)
+            .expect("signal mapping")
+            .expect("entry result");
+        assert!(result.execution_queued);
+        assert!(cycle.pending_execution().is_empty());
+        assert!(cycle.execution_failures().is_empty());
+
+        let execution_engine = shared_engine.lock().expect("lock execution engine");
+        assert!(execution_engine.failures().is_empty());
+        assert_eq!(execution_engine.final_reports().len(), 1);
+        assert_eq!(
+            execution_engine.final_reports()[0].final_status,
+            ExecutionStatus::Filled
+        );
+        assert_eq!(
+            execution_engine
+                .metrics()
+                .request_count(ExecutionIntentKind::Entry, ExecutionStatus::Filled),
+            1
+        );
     }
 
     #[test]
@@ -818,6 +1306,111 @@ mod tests {
         assert_eq!(result.parse_errors, 1);
         assert_eq!(cycle.quality_event_log().len(), 0);
         assert_eq!(cycle.market_data_failures().len(), 1);
+    }
+
+    #[test]
+    fn integration_market_data_signal_trading_cycle_blocks_bad_entries_and_recovers() {
+        let mut signal_cfg = SignalConfig::default();
+        signal_cfg.warmup_events = 1;
+        signal_cfg.fair_value_bias = 1.2;
+        signal_cfg.fair_value_momentum_weight = 0.0;
+        signal_cfg.fair_value_imbalance_weight = 0.0;
+        signal_cfg.fair_value_volatility_weight = 0.0;
+        signal_cfg.fair_value_spread_weight = 0.0;
+
+        let mut feature_builder = FeatureBuilder::new(&signal_cfg).expect("feature builder init");
+        let signal_engine = SignalDecisionEngine::new(&signal_cfg).expect("signal engine init");
+        let mut cycle = TradingCycle::new(risk_engine(), InMemoryNotifier::default());
+        let account = snapshot(1_000.0);
+        let mut applied_quality_events = 0_usize;
+
+        let stale = normalized_event(
+            FeedSource::Polymarket,
+            MarketEventKind::QualitySignal,
+            1,
+            "{\"signal_type\":\"STALE_FEED\",\"health_state\":\"unhealthy\",\"stale_for_ms\":12000}",
+        );
+        let stale_phase_trade = normalized_event(
+            FeedSource::Polymarket,
+            MarketEventKind::Trade,
+            2,
+            "{\"market_prob_up_bps\":5000,\"mid_price_bps\":5000,\"spread_bps\":10,\"bid_liquidity_usd\":3000.0,\"ask_liquidity_usd\":3000.0}",
+        );
+        let mut stale_stream = MockMarketEventStream::new(vec![stale, stale_phase_trade]);
+
+        let stale_ingest = cycle.ingest_market_stream(&mut stale_stream, 30_000, 10);
+        assert_eq!(stale_ingest.quality_updates, 1);
+        assert_eq!(stale_ingest.forwarded_events, 1);
+        assert!(cycle.entry_blocked_by_market_data());
+
+        for record in cycle
+            .quality_event_log()
+            .iter()
+            .skip(applied_quality_events)
+        {
+            signal_engine.on_quality_signal(&record.signal);
+        }
+        applied_quality_events = cycle.quality_event_log().len();
+
+        let stale_pending = cycle.take_pending_market_events();
+        assert_eq!(stale_pending.len(), 1);
+        let stale_snapshot = feature_builder
+            .on_event(&stale_pending[0])
+            .expect("stale phase market event");
+        let stale_decision = signal_engine.evaluate(&stale_snapshot);
+        assert_eq!(stale_decision.action, DecisionAction::Skip);
+        assert_eq!(stale_decision.reason, Some(SkipReason::StaleFeed));
+
+        let stale_result = cycle
+            .process_signal_decision(&stale_decision, &account, 30_001)
+            .expect("stale signal decision processing");
+        assert!(stale_result.is_none());
+        assert!(cycle.pending_execution().is_empty());
+
+        let recovered = normalized_event(
+            FeedSource::Polymarket,
+            MarketEventKind::QualitySignal,
+            3,
+            "{\"signal_type\":\"FEED_RECOVERED\",\"health_state\":\"healthy\"}",
+        );
+        let recovered_phase_trade = normalized_event(
+            FeedSource::Polymarket,
+            MarketEventKind::Trade,
+            4,
+            "{\"market_prob_up_bps\":5050,\"mid_price_bps\":5060,\"spread_bps\":8,\"bid_liquidity_usd\":3200.0,\"ask_liquidity_usd\":3100.0}",
+        );
+        let mut recovered_stream =
+            MockMarketEventStream::new(vec![recovered, recovered_phase_trade]);
+
+        let recovered_ingest = cycle.ingest_market_stream(&mut recovered_stream, 31_000, 10);
+        assert_eq!(recovered_ingest.quality_updates, 1);
+        assert_eq!(recovered_ingest.forwarded_events, 1);
+        assert!(!cycle.entry_blocked_by_market_data());
+
+        for record in cycle
+            .quality_event_log()
+            .iter()
+            .skip(applied_quality_events)
+        {
+            signal_engine.on_quality_signal(&record.signal);
+        }
+
+        let recovered_pending = cycle.take_pending_market_events();
+        assert_eq!(recovered_pending.len(), 1);
+        let recovered_snapshot = feature_builder
+            .on_event(&recovered_pending[0])
+            .expect("recovered phase market event");
+        let recovered_decision = signal_engine.evaluate(&recovered_snapshot);
+        assert_eq!(recovered_decision.action, DecisionAction::LongYes);
+        assert_eq!(recovered_decision.reason, None);
+
+        let recovered_result = cycle
+            .process_signal_decision(&recovered_decision, &account, 31_001)
+            .expect("recovered signal decision processing")
+            .expect("entry process result");
+        assert!(recovered_result.execution_queued);
+        assert_eq!(recovered_result.decision.decision, DecisionKind::Allow);
+        assert_eq!(cycle.pending_execution().len(), 1);
     }
 
     #[test]
